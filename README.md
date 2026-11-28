@@ -1,8 +1,8 @@
 # Market Signal Desk
 
-本地金融市场监控台，提供数据校验、信号筛选、公告去重、可选手机推送和近 24 小时复盘。
+**轻量、本地优先的金融市场信号监控台。** 提供数据校验、信号筛选、公告去重、可选手机推送和近 24 小时复盘。
 
-公开版由一套实际使用约半年的个人监控系统整理而来。它用独立的示例数据和配置演示监控流程。桌面入口打开本机浏览器面板，账户、持仓、生产策略和券商接口均留在个人系统中。
+本项目是独立运行的公开实现，使用合成示例或用户自选的数据源演示完整监控流程，不需要访问任何私人生产系统。桌面入口打开本机浏览器面板。
 
 ## 一键开始
 
@@ -23,7 +23,9 @@
 3. 在 iPhone 安装 [Bark](https://bark.day.app/)，从应用中的示例推送地址取设备 Key，填入面板后保存并点击「发送测试通知」。确认手机收到后，可开启已校验的日线信号推送。合成数据和 CSV 结果仅在面板记录。
 4. 可选的后台刷新每 90 分钟运行一次，应用进程关闭后停止。Windows 桌面入口为快捷方式，macOS 为可执行的 `.command`。Linux 桌面目录可用时提供 `.sh`，是否允许双击取决于桌面环境。
 
-## 运行边界
+## 设计原则与运行边界
+
+先验证数据来源、时间和数值，再生成信号；重复输入不应重复提醒。监控、信号和通知是不同环节，不能把达到阈值解释为买卖指令。本项目适合观察与验证数据链路，不是完整量化交易引擎、实时行情终端或收益预测系统。
 
 面板监听 `127.0.0.1:8768`。配置、密钥、行情记录和告警保存在本机用户数据目录。界面仅返回密钥是否已配置。保护本机账户与备份，分享演示时只使用源码包。面板使用本地浏览器，无需账户或云端服务。启用联网数据源或 Bark 时，相关请求会发往用户选择的供应商。
 
@@ -49,4 +51,4 @@ python -m unittest discover -s tests -v
 
 ## English
 
-A local financial market monitor for data validation, signal alerts, source onboarding and review. Start with synthetic replay, then import your own CSV or configure an Alpha Vantage daily data key. Optional Bark alerts and a desktop launcher are built in. Python 3.10+ required.
+A lightweight, local-first financial market monitor for input validation, deduplicated threshold alerts and review. It is not a trading engine, real-time data terminal or automated execution system. Start with synthetic replay, then import your own CSV or configure an Alpha Vantage daily data key. Optional Bark alerts and a desktop launcher are built in. Python 3.10+ required.
