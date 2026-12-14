@@ -236,21 +236,46 @@ class Desk:
                             (key, iso(now()), source, kind, title, detail, link))
         return (key, title, detail) if result.rowcount else None
 
+    def mark_conflict(self, db, source, symbol, point):
+        db.execute("UPDATE readings SET state='conflict' WHERE source=? AND symbol=? AND ts=?",
+                   (source, symbol, point))
+        self.event(db, source, "blocked", f"{symbol} 数据冲突",
+                   "同一时刻收到不同数值，已暂停该时刻的信号；历史记录不改写。",
+                   f"{symbol}:{point}:conflict")
+
     def record(self, db, conf, source, row):
+        """Reconcile one reading before deciding whether it may produce a signal."""
         dt, symbol, value, change = row
-        state = "fresh" if fresh(source, dt) else "stale"
         point = iso(dt)
-        saved = db.execute("INSERT OR IGNORE INTO readings VALUES (?,?,?,?,?,?)",
-                           (source, symbol, point, value, change, state))
         identity = f"{symbol}:{point}"
-        if state == "stale":
-            if not saved.rowcount:
-                db.execute("UPDATE readings SET state='stale' WHERE source=? AND symbol=? AND ts=?",
-                           (source, symbol, point))
+        prior = db.execute("SELECT value, change, state FROM readings WHERE source=? AND symbol=? AND ts=?",
+                           (source, symbol, point)).fetchone()
+        # A conflicting CSV batch can create a block before any reading is accepted.
+        conflict_key = hashlib.sha256(f"{source}|blocked|{identity}:conflict".encode()).hexdigest()
+        if ((prior and prior["state"] == "conflict")
+                or db.execute("SELECT 1 FROM events WHERE id=?", (conflict_key,)).fetchone()):
+            return "conflict", None
+        if prior and (prior["value"], prior["change"]) != (value, change):
+            self.mark_conflict(db, source, symbol, point)
+            return "conflict", None
+
+        valid = fresh(source, dt)
+        if prior is None:
+            db.execute("INSERT INTO readings VALUES (?,?,?,?,?,?)",
+                       (source, symbol, point, value, change, "fresh" if valid else "stale"))
+        elif prior["state"] == "stale" and valid:
+            db.execute("UPDATE readings SET state='fresh' WHERE source=? AND symbol=? AND ts=?",
+                       (source, symbol, point))
+        else:
+            return ("duplicate" if valid else "stale"), None
+
+        if not valid:
             self.event(db, source, "blocked", f"{symbol} 数据已拦截", "时间戳超出允许范围。", identity)
-        elif saved.rowcount and abs(change) >= conf["threshold"]:
-            return self.event(db, source, "alert", f"{symbol} 达到监控阈值", f"变动 {change:+.2f}%。", identity)
-        return None
+            return "stale", None
+        if abs(change) >= conf["threshold"]:
+            return "accepted", self.event(db, source, "alert", f"{symbol} 达到监控阈值",
+                                          f"变动 {change:+.2f}%。", identity)
+        return "accepted", None
 
     def set_status(self, db, key, value):
         db.execute("INSERT OR REPLACE INTO status VALUES (?,?)", (key, json.dumps(value)))
@@ -273,6 +298,7 @@ class Desk:
 
     def seed(self):
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if self.get_status(db, "demo_step") is not None:
                 return
             conf = self.settings(db)
@@ -305,13 +331,20 @@ class Desk:
             source = conf["source"]
             if source == "demo" and not scheduled:
                 with self.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     self.advance_demo(db, conf)
             if source == "alpha":
                 try:
                     row = alpha_snapshot(conf["symbol"], conf["alpha_key"])
                     with self.connect() as db:
-                        events.append(self.record(db, conf, source, row))
-                        self.set_status(db, "alpha", {"ok": True, "at": iso(now()), "message": "日线响应已接收。"})
+                        db.execute("BEGIN IMMEDIATE")
+                        result, event = self.record(db, conf, source, row)
+                        events.append(event)
+                        message = {"conflict": "日线数据存在同一时刻的数值冲突，未推送。",
+                                   "stale": "日线已收到，但时间超出允许范围。",
+                                   "duplicate": "日线与已接收记录相同。", "accepted": "日线已校验。"}[result]
+                        self.set_status(db, "alpha", {"ok": result not in ("conflict", "stale"),
+                                                     "at": iso(now()), "message": message})
                 except MonitorError as exc:
                     errors.append(str(exc))
                     with self.connect() as db:
@@ -334,13 +367,26 @@ class Desk:
 
     def import_csv(self, text):
         rows = csv_rows(text)
+        groups = {}
+        for dt, symbol, value, change in rows:
+            groups.setdefault((dt, symbol), set()).add((value, change))
+        outcomes = dict.fromkeys(("accepted", "duplicate", "stale", "conflict"), 0)
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             conf = self.settings(db)
             if conf["source"] != "csv":
                 raise MonitorError("请先保存 CSV 数据源设置。")
-            for row in rows:
-                self.record(db, conf, "csv", row)
-            self.set_status(db, "csv", {"ok": True, "at": iso(now()), "message": f"已检查 {len(rows)} 行。"})
+            for (dt, symbol), values in groups.items():
+                if len(values) > 1:
+                    self.mark_conflict(db, "csv", symbol, iso(dt))
+                    outcomes["conflict"] += 1
+                    continue
+                value, change = next(iter(values))
+                result, _ = self.record(db, conf, "csv", (dt, symbol, value, change))
+                outcomes[result] += 1
+            self.set_status(db, "csv", {"ok": not outcomes["conflict"], "at": iso(now()), "message":
+                            f"检查 {len(rows)} 行：接收 {outcomes['accepted']}、已存在 {outcomes['duplicate']}、"
+                            f"超期或超前 {outcomes['stale']}、冲突 {outcomes['conflict']}（按数据点）。"})
         return len(rows)
 
     def test_push(self):
@@ -364,7 +410,7 @@ class Desk:
                                 "AND ts>=? GROUP BY kind", (source, conf["fed"], iso(now() - timedelta(hours=24)))).fetchall()
             rows = [dict(row) for row in reversed(samples)]
             for row in rows:
-                if not fresh(source, timestamp(row["ts"])):
+                if row["state"] != "conflict" and not fresh(source, timestamp(row["ts"])):
                     row["state"] = "stale"
             return {"config": visible, "samples": rows,
                     "events": [dict(r) for r in events], "counts": {r["kind"]: r["count"] for r in counts},

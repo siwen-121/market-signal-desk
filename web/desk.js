@@ -78,7 +78,7 @@ function render() {
     for (const value of [row.symbol, config.source === "alpha" ? row.ts.slice(0, 10) : localDate(row.ts), row.value.toFixed(2), percent(row.change)]) {
       tr.append(element("td", value));
     }
-    tr.append(element("td", row.state === "fresh" ? "有效" : "已拦截", row.state === "fresh" ? "ok" : "bad"));
+    tr.append(element("td", row.state === "fresh" ? "有效" : row.state === "conflict" ? "数值冲突" : "已拦截", row.state === "fresh" ? "ok" : "bad"));
     body.append(tr);
   }
   if (body.children.length === 0) {

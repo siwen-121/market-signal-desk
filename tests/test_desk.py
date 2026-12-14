@@ -67,6 +67,54 @@ class DeskTests(unittest.TestCase):
         push.assert_called_once()
         self.assertEqual(self.desk.snapshot()["events"][0]["delivery"], "sent")
 
+    def test_csv_same_batch_conflict_holds_point_without_picking_a_price(self):
+        at = now().isoformat()
+        self.desk.save({"source": "csv", "threshold": 2})
+        header = "timestamp,symbol,value,change_pct\n"
+        row = f"{at},TEST,104,4\n"
+        other = f"{at},TEST,103,3\n"
+        self.desk.import_csv(header + row + other)
+        self.desk.import_csv(header + other + row)
+        self.desk.import_csv(header + row)
+        state = self.desk.snapshot()
+        self.assertEqual(state["samples"], [])
+        self.assertEqual(state["counts"], {"blocked": 1})
+        self.assertIn("冲突 1", state["status"]["csv"]["message"])
+        self.assertFalse(state["status"]["csv"]["ok"])
+
+    def test_same_point_correction_preserves_history_without_resending(self):
+        at = now()
+        self.desk.save({"source": "alpha", "symbol": "TEST", "threshold": 2,
+                        "alpha_key": "example-test-key", "bark_key": "example-test-device", "push": True})
+        points = [(at, "TEST", 104, 4), (at, "TEST", 107, 7), (at, "TEST", 104, 4)]
+        with patch("monitor.alpha_snapshot", side_effect=points), patch("monitor.bark_push") as push:
+            for _ in points:
+                self.desk.run()
+        push.assert_called_once()
+        state = self.desk.snapshot()
+        self.assertEqual(state["samples"][0]["value"], 104)
+        self.assertEqual(state["samples"][0]["state"], "conflict")
+        self.assertEqual(state["counts"], {"alert": 1, "blocked": 1})
+        self.assertFalse(state["status"]["alpha"]["ok"])
+
+    def test_future_reading_can_recover_once_without_changing_history(self):
+        at = now()
+        self.desk.save({"source": "csv", "threshold": 2})
+        csv = f"timestamp,symbol,value,change_pct\n{at.isoformat()},TEST,103,3\n"
+        with patch("monitor.now", return_value=at - timedelta(minutes=3)):
+            self.desk.import_csv(csv)
+            self.desk.import_csv(csv)
+            self.assertEqual(self.desk.snapshot()["counts"], {"blocked": 1})
+        with patch("monitor.now", return_value=at):
+            self.desk.import_csv(csv)
+            self.desk.import_csv(csv)
+            state = self.desk.snapshot()
+            self.assertEqual(state["samples"][0]["state"], "fresh")
+            self.assertEqual(state["counts"], {"blocked": 1, "alert": 1})
+        with patch("monitor.now", return_value=at + timedelta(minutes=21)):
+            self.desk.import_csv(csv)
+            self.assertEqual(self.desk.snapshot()["counts"], {"blocked": 1, "alert": 1})
+
     def test_bark_uses_json_post_to_fixed_host(self):
         with patch("monitor.fetch", return_value=b'{"code":200}') as fetch:
             bark_push("example-test-device", "Test", "Synthetic test")
